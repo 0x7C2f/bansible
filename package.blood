@@ -1,0 +1,9 @@
+Package {
+    name: "bansible"
+    version: "1.0.0"
+    entry: "bansible.main"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

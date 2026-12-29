@@ -1,0 +1,178 @@
+namespace bansible
+
+// Thin CLI entry point and playbook orchestrator.
+// All parsing, expression evaluation, role state, and host IO live in dedicated deep modules.
+
+const VERSION: str = "1.0.0"
+
+pub struct RunConfig {
+    pub playbook: str
+    pub tags: Vec<str>
+    pub skip_tags: Vec<str>
+    pub extra_vars: Map<str, str>
+    pub check_mode: bool
+    pub diff_mode: bool
+    pub list_roles: bool
+    pub list_tasks: bool
+    pub show_help: bool
+    pub show_version: bool
+}
+
+pub fn should_run_role(role: RoleRef, filter_tags: Vec<str>, skip_tags: Vec<str>) -> bool {
+    for st in skip_tags {
+        if role.name == st {
+            return false
+        }
+        for rt in role.tags {
+            if rt == st {
+                return false
+            }
+        }
+    }
+    if filter_tags.is_empty() {
+        return true
+    }
+    for want in filter_tags {
+        if role.name == want {
+            return true
+        }
+        for rt in role.tags {
+            if rt == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_args(args: Vec<str>) -> RunConfig {
+    let cfg = RunConfig {
+        playbook: "",
+        tags: [],
+        skip_tags: [],
+        extra_vars: Map.new(),
+        check_mode: false,
+        diff_mode: false,
+        list_roles: false,
+        list_tasks: false,
+        show_help: false,
+        show_version: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            cfg.show_help = true
+        } else if a == "--version" || a == "-V" {
+            cfg.show_version = true
+        } else if a == "--check" || a == "-C" {
+            cfg.check_mode = true
+        } else if a == "--diff" || a == "-D" {
+            cfg.diff_mode = true
+        } else if a == "--list-roles" {
+            cfg.list_roles = true
+        } else if a == "--list-tasks" {
+            cfg.list_tasks = true
+        } else if (a == "--tags" || a == "-t") && i + 1 < args.len() {
+            i += 1
+            for t in args[i].split(",") {
+                let clean = t.trim()
+                if !clean.is_empty() {
+                    cfg.tags.push(clean.clone())
+                }
+            }
+        } else if a == "--skip-tags" && i + 1 < args.len() {
+            i += 1
+            for t in args[i].split(",") {
+                let clean = t.trim()
+                if !clean.is_empty() {
+                    cfg.skip_tags.push(clean.clone())
+                }
+            }
+        } else if (a == "-e" || a == "--extra-vars") && i + 1 < args.len() {
+            i += 1
+            let pair = args[i]
+            let eq = pair.find("=") catch { NotFound { .. } => 999999 }
+            if eq < pair.len() {
+                let ek = pair[0..eq].trim().clone()
+                let ev = unquote(pair[eq + 1..pair.len()])
+                if !ek.is_empty() {
+                    cfg.extra_vars.insert(ek, ev)
+                }
+            }
+        } else if !a.starts_with("-") {
+            cfg.playbook = a.clone()
+        }
+        i += 1
+    }
+    cfg
+}
+
+pub fn run_playbook(cfg: RunConfig) -> u8 needs { HostEffects } {
+    if cfg.show_version {
+        HostEffects.write_out("bansible $VERSION")
+        return 0
+    }
+    if cfg.show_help || cfg.playbook.is_empty() {
+        HostEffects.write_out("Usage: bansible [OPTIONS] PLAYBOOK.yml\n  -C, --check           Dry-run without making changes\n  -D, --diff            Show template change marker\n  -t, --tags TAGS       Comma-separated role tags\n      --skip-tags TAGS  Comma-separated role tags to skip\n  -e, --extra-vars K=V  Override variable (repeatable)\n      --list-roles      List roles matching tags\n      --list-tasks      List tasks in matching roles\n  -V, --version         Show version\n  -h, --help            Show help")
+        return if cfg.show_help { 0 } else { 2 }
+    }
+    if !HostEffects.exists(cfg.playbook) {
+        HostEffects.write_err("bansible: cannot read playbook ${cfg.playbook}")
+        return 2
+    }
+    let pb_text = HostEffects.read_text(cfg.playbook)
+    let pb_dir = std.path.parent(cfg.playbook) catch { NotFound { .. } => "." }
+    let repo_root = std.path.parent(pb_dir) catch { NotFound { .. } => "." }
+    let roles = parse_playbook_roles(pb_text)
+    if cfg.list_roles {
+        for r in roles {
+            if should_run_role(r, cfg.tags, cfg.skip_tags) {
+                HostEffects.write_out(r.name)
+            }
+        }
+        return 0
+    }
+    let facts = gather_facts()
+    let totals = RunStats { ok: 0, changed: 0, skipped: 0, failed: 0 }
+    for r in roles {
+        if !should_run_role(r, cfg.tags, cfg.skip_tags) {
+            continue
+        }
+        let role_dir = std.path.join(std.path.join(repo_root, "roles"), r.name)
+        let parsed = parse_defaults_full(HostEffects.read_text(std.path.join(role_dir, "defaults/main.yml")))
+        let state = new_role_state(r.name, role_dir, cfg.check_mode, cfg.diff_mode, parsed, facts, cfg.extra_vars)
+        let tasks_path = std.path.join(role_dir, "tasks/main.yml")
+        if !HostEffects.exists(tasks_path) {
+            continue
+        }
+        let tasks = parse_tasks_yaml(HostEffects.read_text(tasks_path))
+        if cfg.list_tasks {
+            HostEffects.write_out("\nrole: ${r.name}")
+            for t in tasks {
+                let lbl = if t.name.is_empty() { t.module.clone() } else { t.name.clone() }
+                HostEffects.write_out("  - $lbl (${t.module})")
+            }
+            continue
+        }
+        HostEffects.write_out("\nPLAY ROLE [${r.name}] ********************************************")
+        for t in tasks {
+            exec_task(t, mut state)
+        }
+        flush_handlers(mut state)
+        merge_stats(mut totals, state.stats)
+    }
+    if !cfg.list_tasks {
+        HostEffects.write_out("\nRECAP: ok=${totals.ok} changed=${totals.changed} skipped=${totals.skipped} failed=${totals.failed}")
+    }
+    if totals.failed > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg = parse_args(std.os.args())
+        provide { LiveHostEffects } {
+            run_playbook(cfg)
+        }
+    }
+}

@@ -1,0 +1,329 @@
+namespace bansible
+
+// YAML parsing module powered by the official pure-Blood `yaml` (YAML 1.2.2) package.
+// Exposes explicit typed fields on TaskDef with zero sentinel keys in args.
+
+pub struct RoleRef {
+    pub name: str
+    pub tags: Vec<str>
+    pub become: bool
+}
+
+pub struct TaskDef {
+    pub name: str
+    pub module: str
+    pub args: Map<str, str>
+    pub raw_arg: str
+    pub argv: Vec<str>
+    pub that: Vec<str>
+    pub loop_expr: str
+    pub loop_items: Vec<str>
+    pub when_conds: Vec<str>
+    pub become: bool
+    pub register: str
+    pub notify: Vec<str>
+    pub check_mode_override: str
+    pub changed_when: str
+}
+
+pub struct ParsedDefaults {
+    pub scalars: Map<str, str>
+    pub lists: Map<str, Vec<str>>
+    pub dict_lists: Map<str, Vec<Map<str, str>>>
+}
+
+pub fn empty_task() -> TaskDef {
+    TaskDef {
+        name: "",
+        module: "",
+        args: Map.new(),
+        raw_arg: "",
+        argv: [],
+        that: [],
+        loop_expr: "",
+        loop_items: [],
+        when_conds: [],
+        become: false,
+        register: "",
+        notify: [],
+        check_mode_override: "",
+        changed_when: "",
+    }
+}
+
+pub fn unquote(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn parse_inline_list(raw: str) -> Vec<str> {
+    let s = raw.trim()
+    let out: Vec<str> = []
+    if !s.starts_with("[") || !s.ends_with("]") {
+        return out
+    }
+    let inner = s[1..s.len() - 1].trim()
+    if inner.is_empty() {
+        return out
+    }
+    for part in inner.split(",") {
+        let item = unquote(part)
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
+fn node_str(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let resolved = doc.resolve(id) ?? id
+    doc.as_str(resolved) ?? ""
+}
+
+fn node_to_str_vec(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let resolved = doc.resolve(id) ?? id
+    if doc.kind(resolved) == .Scalar {
+        let s = node_str(doc, resolved)
+        if !s.is_empty() {
+            out.push(s)
+        }
+        return out
+    }
+    if doc.kind(resolved) != .Seq {
+        return out
+    }
+    let cur_opt = doc.first_child(resolved)
+    while cur_opt is .Some(child) {
+        let s = node_str(doc, child)
+        if !s.is_empty() {
+            out.push(s)
+        }
+        cur_opt = doc.next_child(resolved, child)
+    }
+    out
+}
+
+/// Parses scalar, list, and dict-list variables from a role `defaults/main.yml`.
+pub fn parse_defaults_full(text: str) -> ParsedDefaults {
+    let scalars: Map<str, str> = Map.new()
+    let lists: Map<str, Vec<str>> = Map.new()
+    let dict_lists: Map<str, Vec<Map<str, str>>> = Map.new()
+    if text.trim().is_empty() {
+        return ParsedDefaults { scalars, lists, dict_lists }
+    }
+    let doc = yaml.Doc.parse(text) catch {
+        yaml.Error { .. } => return ParsedDefaults { scalars, lists, dict_lists }
+    }
+    let .Some(root) = doc.root_id() else {
+        return ParsedDefaults { scalars, lists, dict_lists }
+    }
+    if doc.kind(root) != .Map {
+        return ParsedDefaults { scalars, lists, dict_lists }
+    }
+    let cur_opt = doc.first_child(root)
+    while cur_opt is .Some(k_node) {
+        let .Some(v_node) = doc.next_child(root, k_node) else {
+            break
+        }
+        let key = node_str(doc, k_node)
+        let vr = doc.resolve(v_node) ?? v_node
+        match doc.kind(vr) {
+            .Scalar => {
+                scalars.insert(key, node_str(doc, vr))
+            }
+            .Seq => {
+                let first_opt = doc.first_child(vr)
+                match first_opt {
+                    .None => {
+                        lists.insert(key.clone(), [])
+                        scalars.insert(key, "[]")
+                    }
+                    .Some(first) => {
+                        let fr = doc.resolve(first) ?? first
+                        if doc.kind(fr) == .Map {
+                            let dlist: Vec<Map<str, str>> = []
+                            let item_opt: Option<yaml.NodeId> = .Some(first)
+                            while item_opt is .Some(item_n) {
+                                let ir = doc.resolve(item_n) ?? item_n
+                                if doc.kind(ir) == .Map {
+                                    let dm: Map<str, str> = Map.new()
+                                    let dk_opt = doc.first_child(ir)
+                                    while dk_opt is .Some(dk_n) {
+                                        let .Some(dv_n) = doc.next_child(ir, dk_n) else { break }
+                                        let dk = node_str(doc, dk_n)
+                                        let dv = node_str(doc, dv_n)
+                                        if !dk.is_empty() {
+                                            dm.insert(dk, dv)
+                                        }
+                                        dk_opt = doc.next_child(ir, dv_n)
+                                    }
+                                    dlist.push(dm)
+                                }
+                                item_opt = doc.next_child(vr, item_n)
+                            }
+                            dict_lists.insert(key, dlist)
+                        } else {
+                            lists.insert(key, node_to_str_vec(doc, vr))
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        cur_opt = doc.next_child(root, v_node)
+    }
+    ParsedDefaults { scalars, lists, dict_lists }
+}
+
+/// Parses role entries (`- role: <name>`, `tags`, `become`) from a playbook YAML file.
+pub fn parse_playbook_roles(text: str) -> Vec<RoleRef> {
+    let roles: Vec<RoleRef> = []
+    if text.trim().is_empty() {
+        return roles
+    }
+    let doc = yaml.Doc.parse(text) catch {
+        yaml.Error { .. } => return roles
+    }
+    let .Some(root) = doc.root_id() else {
+        return roles
+    }
+    if doc.kind(root) != .Seq {
+        return roles
+    }
+    let play_opt = doc.first_child(root)
+    while play_opt is .Some(play_n) {
+        let pr = doc.resolve(play_n) ?? play_n
+        if doc.kind(pr) == .Map {
+            if doc.get(pr, "roles") is .Some(roles_n) {
+                let rr = doc.resolve(roles_n) ?? roles_n
+                if doc.kind(rr) == .Seq {
+                    let r_opt = doc.first_child(rr)
+                    while r_opt is .Some(rn) {
+                        let rnr = doc.resolve(rn) ?? rn
+                        if doc.kind(rnr) == .Scalar {
+                            let rname = node_str(doc, rnr)
+                            if !rname.is_empty() {
+                                roles.push(RoleRef { name: rname, tags: [], become: false })
+                            }
+                        } else if doc.kind(rnr) == .Map {
+                            let rname = match doc.get(rnr, "role") {
+                                .Some(n) => node_str(doc, n)
+                                .None => ""
+                            }
+                            let tags = match doc.get(rnr, "tags") {
+                                .Some(n) => node_to_str_vec(doc, n)
+                                .None => []
+                            }
+                            let become_v = match doc.get(rnr, "become") {
+                                .Some(n) => node_str(doc, n) == "true"
+                                .None => false
+                            }
+                            if !rname.is_empty() {
+                                roles.push(RoleRef { name: rname, tags, become: become_v })
+                            }
+                        }
+                        r_opt = doc.next_child(rr, rn)
+                    }
+                }
+            }
+        }
+        play_opt = doc.next_child(root, play_n)
+    }
+    roles
+}
+
+fn is_task_meta_key(k: str) -> bool {
+    k == "name" || k == "become" || k == "register" || k == "notify" || k == "when" || k == "loop" || k == "loop_control" || k == "changed_when" || k == "failed_when" || k == "check_mode" || k == "tags" || k == "vars" || k == "args"
+}
+
+/// Parses task or handler blocks into typed TaskDef structs with no sentinel keys.
+pub fn parse_tasks_yaml(text: str) -> Vec<TaskDef> {
+    let tasks: Vec<TaskDef> = []
+    if text.trim().is_empty() {
+        return tasks
+    }
+    let doc = yaml.Doc.parse(text) catch {
+        yaml.Error { .. } => return tasks
+    }
+    let .Some(root) = doc.root_id() else {
+        return tasks
+    }
+    if doc.kind(root) != .Seq {
+        return tasks
+    }
+    let t_opt = doc.first_child(root)
+    while t_opt is .Some(t_n) {
+        let tr = doc.resolve(t_n) ?? t_n
+        if doc.kind(tr) == .Map {
+            let task = empty_task()
+            let k_opt = doc.first_child(tr)
+            while k_opt is .Some(k_n) {
+                let .Some(v_n) = doc.next_child(tr, k_n) else { break }
+                let k = node_str(doc, k_n)
+                let vr = doc.resolve(v_n) ?? v_n
+                if k == "name" {
+                    task.name = node_str(doc, vr)
+                } else if k == "become" {
+                    task.become = node_str(doc, vr) == "true"
+                } else if k == "register" {
+                    task.register = node_str(doc, vr)
+                } else if k == "check_mode" {
+                    task.check_mode_override = node_str(doc, vr)
+                } else if k == "changed_when" {
+                    task.changed_when = node_str(doc, vr)
+                } else if k == "notify" {
+                    task.notify = node_to_str_vec(doc, vr)
+                } else if k == "when" {
+                    task.when_conds = node_to_str_vec(doc, vr)
+                } else if k == "loop" {
+                    if doc.kind(vr) == .Seq {
+                        task.loop_items = node_to_str_vec(doc, vr)
+                    } else {
+                        task.loop_expr = node_str(doc, vr)
+                    }
+                } else if !is_task_meta_key(k) {
+                    task.module = k
+                    match doc.kind(vr) {
+                        .Scalar => {
+                            task.raw_arg = node_str(doc, vr)
+                        }
+                        .Map => {
+                            let ak_opt = doc.first_child(vr)
+                            while ak_opt is .Some(ak_n) {
+                                let .Some(av_n) = doc.next_child(vr, ak_n) else { break }
+                                let ak = node_str(doc, ak_n)
+                                let avr = doc.resolve(av_n) ?? av_n
+                                if ak == "argv" && doc.kind(avr) == .Seq {
+                                    task.argv = node_to_str_vec(doc, avr)
+                                } else if ak == "that" {
+                                    task.that = node_to_str_vec(doc, avr)
+                                } else if doc.kind(avr) == .Scalar {
+                                    task.args.insert(ak, node_str(doc, avr))
+                                } else if doc.kind(avr) == .Seq {
+                                    let joined = std.text.join(node_to_str_vec(doc, avr), ",")
+                                    task.args.insert(ak, "[$joined]")
+                                }
+                                ak_opt = doc.next_child(vr, av_n)
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                k_opt = doc.next_child(tr, v_n)
+            }
+            if !task.name.is_empty() || !task.module.is_empty() {
+                tasks.push(task)
+            }
+        }
+        t_opt = doc.next_child(root, t_n)
+    }
+    tasks
+}

@@ -1,0 +1,291 @@
+namespace bansible
+
+// Tests covering YAML parsing, unified expression evaluation, role-state scoping,
+// CLI flag parsing, and full task execution via an in-memory HostEffects adapter.
+
+struct FakeHostState {
+    files: Map<str, str>
+    dirs: Map<str, bool>
+    symlinks: Map<str, bool>
+    unreadable_dirs: Map<str, bool>
+    cmd_rc: Map<str, i32>
+    cmd_stdout: Map<str, str>
+    env: Map<str, str>
+    stdout_lines: Vec<str>
+    stderr_lines: Vec<str>
+}
+
+fn new_fake_host() -> FakeHostState {
+    FakeHostState {
+        files: Map.new(),
+        dirs: Map.new(),
+        symlinks: Map.new(),
+        unreadable_dirs: Map.new(),
+        cmd_rc: Map.new(),
+        cmd_stdout: Map.new(),
+        env: Map.new(),
+        stdout_lines: [],
+        stderr_lines: [],
+    }
+}
+
+layer FakeHostEffects(box: std.sync.Shared<std.sync.Mutex<FakeHostState>>): HostEffects {
+    fn exists(path: str) -> bool {
+        std.sync.Shared.with_mutex(box) { s => s.files.contains(path) || s.dirs.contains(path) }
+    }
+
+    fn is_symlink(path: str) -> bool {
+        std.sync.Shared.with_mutex(box) { s => s.symlinks.contains(path) }
+    }
+
+    fn is_readable(path: str) -> bool {
+        std.sync.Shared.with_mutex(box) { s => s.files.contains(path) }
+    }
+
+    fn parent_dir_readable(path: str) -> bool {
+        let parent = std.path.parent(path) catch { NotFound { .. } => return true }
+        std.sync.Shared.with_mutex(box) { s => !s.unreadable_dirs.contains(parent) }
+    }
+
+    fn read_text(path: str) -> str {
+        std.sync.Shared.with_mutex(box) { s => s.files.lookup(path) ?? "" }
+    }
+
+    fn write_text(path: str, content: str) -> bool {
+        std.sync.Shared.with_mutex(box) { s => s.files.insert(path.clone(), content.clone()) }
+        true
+    }
+
+    fn make_dir_all(path: str) -> bool {
+        std.sync.Shared.with_mutex(box) { s => s.dirs.insert(path.clone(), true) }
+        true
+    }
+
+    fn remove(path: str) -> bool {
+        std.sync.Shared.with_mutex(box) { s =>
+            let _ = s.files.remove(path)
+            let _ = s.dirs.remove(path)
+        }
+        true
+    }
+
+    fn run_cmd(prog: str, args: Vec<str>) -> ExecOutput {
+        let key = if args.is_empty() { prog.clone() } else { "$prog ${std.text.join(args, " ")}" }
+        std.sync.Shared.with_mutex(box) { s =>
+            let rc = s.cmd_rc.lookup(key) ?? (s.cmd_rc.lookup(prog) ?? 0)
+            let out = s.cmd_stdout.lookup(key) ?? (s.cmd_stdout.lookup(prog) ?? "")
+            ExecOutput { rc, stdout: out }
+        }
+    }
+
+    fn run_shell(cmd: str, chdir: str) -> ExecOutput {
+        let _ = chdir
+        std.sync.Shared.with_mutex(box) { s =>
+            let rc = s.cmd_rc.lookup(cmd) ?? 0
+            let out = s.cmd_stdout.lookup(cmd) ?? ""
+            ExecOutput { rc, stdout: out }
+        }
+    }
+
+    fn env_var(name: str) -> str {
+        std.sync.Shared.with_mutex(box) { s => s.env.lookup(name) ?? "" }
+    }
+
+    fn write_out(line: str) {
+        std.sync.Shared.with_mutex(box) { s => s.stdout_lines.push(line.clone()) }
+    }
+
+    fn write_err(line: str) {
+        std.sync.Shared.with_mutex(box) { s => s.stderr_lines.push(line.clone()) }
+    }
+}
+
+fn empty_state() -> RoleState {
+    let parsed = ParsedDefaults { scalars: Map.new(), lists: Map.new(), dict_lists: Map.new() }
+    new_role_state("test", "/roles/test", false, false, parsed, Map.new(), Map.new())
+}
+
+test "yaml parser extracts roles, defaults, and typed TaskDef without sentinels" {
+    let pb = """
+---
+- name: Workstation
+  roles:
+    - role: common
+      tags:
+        - common
+    - role: blood_daemons
+      tags: [blood_daemons]
+"""
+    let roles = parse_playbook_roles(pb)
+    assert(roles.len() == 2)
+    assert(roles[0].name == "common")
+    assert(roles[1].tags[0] == "blood_daemons")
+
+    let defs = """
+---
+pkg: brave-bin
+empty_deps: []
+bins:
+  - name: a
+    dest: a.bin
+  - name: b
+    dest: b.bin
+"""
+    let pd = parse_defaults_full(defs)
+    assert(pd.scalars.lookup("pkg") == .Some("brave-bin"))
+    assert((pd.lists.lookup("empty_deps") ?? ["x"]).is_empty())
+    assert((pd.dict_lists.lookup("bins") ?? []).len() == 2)
+
+    let tasks_yml = """
+---
+- name: Probe python
+  ansible.builtin.command:
+    argv:
+      - python
+      - --version
+  register: py_ver
+  check_mode: false
+  changed_when: false
+- name: Check flag
+  ansible.builtin.assert:
+    that:
+      - py_ver.rc == 0
+    fail_msg: "missing"
+"""
+    let tasks = parse_tasks_yaml(tasks_yml)
+    assert(tasks.len() == 2)
+    assert(tasks[0].argv.len() == 2)
+    assert(tasks[0].argv[0] == "python")
+    assert(tasks[0].argv[1] == "--version")
+    assert(tasks[0].args.len() == 0)
+    assert(tasks[1].that.len() == 1)
+    assert(tasks[1].that[0] == "py_ver.rc == 0")
+}
+
+test "unified evaluator handles nested for, chained filters, default(x,true), ternary" {
+    let st = empty_state()
+    set_scalar(mut st, "fact_user_dir", "/home/user")
+    set_scalar(mut st, "empty_val", "")
+    set_scalar(mut st, "flag", "true")
+    set_scalar(mut st, "item", ".bashrc.j2")
+    st.lists.insert("pkgs", ["base", "glibc"])
+    assert(eval_template("{{ item | regex_replace('\\\\.j2$', '') }}", st) == ".bashrc")
+    assert(eval_template("{{ empty_val | default('fallback', true) }}", st) == "fallback")
+    assert(eval_template("{{ empty_val | default('fallback', false) }}", st) == "")
+    assert(eval_template("{{ 'yes' if (pkgs | length > 0) else 'no' }}", st) == "yes")
+    assert(eval_template("{{ ansible_facts['user_dir'] | dirname }}", st) == "/home")
+    assert(eval_template("{% for p in pkgs %}{{ p }} {% endfor %}", st) == "base glibc ")
+    assert(eval_when("ansible_facts['user_dir'] == '/home/user'", st))
+    assert(eval_when("flag | bool", st))
+    set_scalar(mut st, "node_ver", "v22.24.0")
+    assert(eval_when("node_ver is version_compare('22.20.0', '>=')", st))
+    assert(!eval_when("node_ver is version_compare('24.0.0', '>=')", st))
+}
+
+test "parse_args does not skip next arg when -e lacks equals" {
+    let cfg = parse_args(["-e", "broken_flag", "--check", "--skip-tags", "vlc", "playbooks/site.yml"])
+    assert(cfg.check_mode)
+    assert(cfg.skip_tags.len() == 1)
+    assert(cfg.skip_tags[0] == "vlc")
+    assert(cfg.playbook == "playbooks/site.yml")
+    assert(cfg.extra_vars.len() == 0)
+}
+
+test "in-memory adapter tests file, copy, unreadable dir, template, replace, and systemd" {
+    let fake = new_fake_host()
+    fake.files.insert("/roles/demo/templates/app.conf.j2", "user={{ name | quote }}\n")
+    fake.files.insert("/etc/cfg.txt", "keep\n# bind voxtype record toggle\nend\n")
+    fake.unreadable_dirs.insert("/etc/sudoers.d", true)
+    fake.cmd_rc.insert("systemctl is-enabled demo", 0)
+    fake.cmd_rc.insert("systemctl is-active demo", 0)
+    let box = std.sync.Shared.new_mutex<FakeHostState>(fake)
+    provide { FakeHostEffects(box) } {
+        let pd = ParsedDefaults { scalars: Map.new(), lists: Map.new(), dict_lists: Map.new() }
+        pd.scalars.insert("name", "my user")
+        let st = new_role_state("demo", "/roles/demo", false, false, pd, Map.new(), Map.new())
+
+        let t_mkdir = empty_task()
+        t_mkdir.name = "mkdir"
+        t_mkdir.module = "ansible.builtin.file"
+        t_mkdir.args.insert("path", "/tmp/work")
+        t_mkdir.args.insert("state", "directory")
+        exec_task(t_mkdir, mut st)
+        assert(st.stats.changed == 1)
+
+        // Second run is idempotent
+        exec_task(t_mkdir, mut st)
+        assert(st.stats.ok == 1)
+
+        // Unreadable parent dir skips cleanly
+        let t_sudo = empty_task()
+        t_sudo.name = "sudoers"
+        t_sudo.module = "ansible.builtin.copy"
+        t_sudo.args.insert("dest", "/etc/sudoers.d/99-test")
+        t_sudo.args.insert("content", "ALL")
+        exec_task(t_sudo, mut st)
+        assert(st.stats.skipped == 1)
+
+        // Template renders with quote filter
+        let t_tmpl = empty_task()
+        t_tmpl.name = "conf"
+        t_tmpl.module = "ansible.builtin.template"
+        t_tmpl.args.insert("src", "app.conf.j2")
+        t_tmpl.args.insert("dest", "/etc/app.conf")
+        exec_task(t_tmpl, mut st)
+        assert(std.sync.Shared.with_mutex(box) { s => s.files.lookup("/etc/app.conf") } == .Some("user='my user'\n"))
+
+        // Pure-Blood regex replace
+        let t_rep = empty_task()
+        t_rep.name = "strip"
+        t_rep.module = "ansible.builtin.replace"
+        t_rep.args.insert("path", "/etc/cfg.txt")
+        t_rep.args.insert("regexp", "(?m)^.*\\bvoxtype\\s+record\\s+toggle\\b.*(?:\\n|\\r\\n)?")
+        t_rep.args.insert("replace", "")
+        exec_task(t_rep, mut st)
+        assert(std.sync.Shared.with_mutex(box) { s => s.files.lookup("/etc/cfg.txt") } == .Some("keep\nend\n"))
+
+        // Systemd reports ok when already enabled and active
+        let t_svc = empty_task()
+        t_svc.name = "svc"
+        t_svc.module = "ansible.builtin.systemd"
+        t_svc.args.insert("name", "demo")
+        t_svc.args.insert("enabled", "true")
+        t_svc.args.insert("state", "started")
+        exec_task(t_svc, mut st)
+        assert(st.stats.ok == 2)
+    }
+    std.sync.Shared.release_mutex(move box)
+}
+
+test "loop scalar register persists and handlers flush with recursion guard" {
+    let fake = new_fake_host()
+    fake.files.insert("/roles/h/handlers/main.yml", """
+---
+- name: Reload cfg
+  ansible.builtin.set_fact:
+    reloaded: "yes"
+- name: Trigger nested
+  ansible.builtin.meta: flush_handlers
+""")
+    let box = std.sync.Shared.new_mutex<FakeHostState>(fake)
+    provide { FakeHostEffects(box) } {
+        let pd = ParsedDefaults { scalars: Map.new(), lists: Map.new(), dict_lists: Map.new() }
+        let st = new_role_state("h", "/roles/h", false, false, pd, Map.new(), Map.new())
+
+        let t_loop = empty_task()
+        t_loop.name = "stat files"
+        t_loop.module = "ansible.builtin.stat"
+        t_loop.loop_items = ["/a", "/b"]
+        t_loop.args.insert("path", "{{ item }}")
+        t_loop.register = "st_res"
+        exec_task(t_loop, mut st)
+        assert(st.scalars.lookup("st_res.stat.path") == .Some("/b"))
+        assert((st.reg_results.lookup("st_res") ?? []).len() == 2)
+
+        notify_handlers(mut st, ["Reload cfg", "Trigger nested"])
+        flush_handlers(mut st)
+        assert(st.scalars.lookup("reloaded") == .Some("yes"))
+        assert(st.pending_handlers.is_empty())
+    }
+    std.sync.Shared.release_mutex(move box)
+}

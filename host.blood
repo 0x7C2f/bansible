@@ -1,0 +1,143 @@
+namespace bansible
+
+// OS/IO seam isolating all host side effects behind one small service interface.
+// Two real adapters satisfy this seam: LiveHostEffects (CLI) and FakeHostEffects (tests).
+
+pub struct ExecOutput {
+    pub rc: i32
+    pub stdout: str
+}
+
+pub service HostEffects {
+    fn exists(path: str) -> bool
+    fn is_symlink(path: str) -> bool
+    fn is_readable(path: str) -> bool
+    fn parent_dir_readable(path: str) -> bool
+    fn read_text(path: str) -> str
+    fn write_text(path: str, content: str) -> bool
+    fn make_dir_all(path: str) -> bool
+    fn remove(path: str) -> bool
+    fn run_cmd(prog: str, args: Vec<str>) -> ExecOutput
+    fn run_shell(cmd: str, chdir: str) -> ExecOutput
+    fn env_var(name: str) -> str
+    fn write_out(line: str)
+    fn write_err(line: str)
+}
+
+pub layer LiveHostEffects: HostEffects
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio }
+{
+    fn exists(path: str) -> bool {
+        std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    }
+
+    fn is_symlink(path: str) -> bool {
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+        st.kind == .Symlink
+    }
+
+    fn is_readable(path: str) -> bool {
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return false
+        }
+        try {
+            let _ = std.sys.Fs.read_text(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            Malformed { .. } => false
+        }
+    }
+
+    fn parent_dir_readable(path: str) -> bool {
+        let parent = std.path.parent(path) catch { NotFound { .. } => return true }
+        let p_exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+        if !p_exists {
+            return true
+        }
+        try {
+            let _ = std.sys.Fs.list(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn read_text(path: str) -> str {
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return ""
+        }
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => ""
+            Malformed { .. } => ""
+        }
+    }
+
+    fn write_text(path: str, content: str) -> bool {
+        try {
+            std.sys.write_text(path, content)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn make_dir_all(path: str) -> bool {
+        try {
+            std.sys.Fs.make_dir_all(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn remove(path: str) -> bool {
+        try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn run_cmd(prog: str, args: Vec<str>) -> ExecOutput {
+        let cmd = std.sys.command(prog)
+        for a in args {
+            cmd.args.push(a.clone())
+        }
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => return ExecOutput { rc: 1, stdout: "" }
+            std.sys.Nonzero { .. } => return ExecOutput { rc: 1, stdout: "" }
+        }
+        ExecOutput { rc: 0, stdout: out.stdout.trim().clone() }
+    }
+
+    fn run_shell(shell_cmd: str, chdir: str) -> ExecOutput {
+        let cmd = std.sys.command("sh")
+        cmd.args.push("-c")
+        if !chdir.is_empty() {
+            cmd.args.push("cd \"$chdir\" && $shell_cmd")
+        } else {
+            cmd.args.push(shell_cmd.clone())
+        }
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => return ExecOutput { rc: 1, stdout: "" }
+            std.sys.Nonzero { .. } => return ExecOutput { rc: 1, stdout: "" }
+        }
+        ExecOutput { rc: 0, stdout: out.stdout.trim().clone() }
+    }
+
+    fn env_var(name: str) -> str {
+        std.sys.Env.var(name) ?? ""
+    }
+
+    fn write_out(line: str) {
+        std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => () }
+    }
+
+    fn write_err(line: str) {
+        std.sys.Stdio.eprintln(line)
+    }
+}

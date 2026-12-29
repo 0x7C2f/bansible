@@ -1,0 +1,158 @@
+namespace bansible
+
+// Deep role execution state module owning role vars, lists, loop scoping,
+// registered results, pending handler notifications, and run statistics.
+
+pub struct RunStats {
+    pub ok: u64
+    pub changed: u64
+    pub skipped: u64
+    pub failed: u64
+}
+
+pub struct RoleState {
+    pub role_name: str
+    pub role_dir: str
+    pub check_mode: bool
+    pub diff_mode: bool
+    pub scalars: Map<str, str>
+    pub lists: Map<str, Vec<str>>
+    pub dict_lists: Map<str, Vec<Map<str, str>>>
+    pub reg_results: Map<str, Vec<Map<str, str>>>
+    pub pending_handlers: Vec<str>
+    pub stats: RunStats
+    pub flushing_handlers: bool
+    pub has_item: bool
+    pub item_scalar: str
+    pub item_fields: Map<str, str>
+    pub item_label: str
+}
+
+pub fn new_role_state(
+    role_name: str,
+    role_dir: str,
+    check_mode: bool,
+    diff_mode: bool,
+    parsed: ParsedDefaults,
+    facts: Map<str, str>,
+    extra_vars: Map<str, str>,
+) -> RoleState {
+    let scalars: Map<str, str> = Map.new()
+    for fk in facts.keys_view() {
+        scalars.insert(fk.clone(), facts.lookup(fk) ?? "")
+    }
+    scalars.insert("ansible_check_mode", if check_mode { "true" } else { "false" })
+    for dk in parsed.scalars.keys_view() {
+        scalars.insert(dk.clone(), parsed.scalars.lookup(dk) ?? "")
+    }
+    for ek in extra_vars.keys_view() {
+        scalars.insert(ek.clone(), extra_vars.lookup(ek) ?? "")
+    }
+    RoleState {
+        role_name: role_name.clone(),
+        role_dir: role_dir.clone(),
+        check_mode,
+        diff_mode,
+        scalars,
+        lists: parsed.lists.clone(),
+        dict_lists: parsed.dict_lists.clone(),
+        reg_results: Map.new(),
+        pending_handlers: [],
+        stats: RunStats { ok: 0, changed: 0, skipped: 0, failed: 0 },
+        flushing_handlers: false,
+        has_item: false,
+        item_scalar: "",
+        item_fields: Map.new(),
+        item_label: "",
+    }
+}
+
+pub fn lookup_var(state: RoleState, name: str) -> Option<str> {
+    if state.has_item {
+        if name == "item" {
+            return .Some(state.item_scalar.clone())
+        }
+        if name.starts_with("item.") {
+            let sub = name[5..name.len()].clone()
+            if state.item_fields.contains(sub) {
+                return state.item_fields.lookup(sub)
+            }
+        }
+    }
+    state.scalars.lookup(name)
+}
+
+pub fn set_scalar(mut state: RoleState, key: str, value: str) {
+    state.scalars.insert(key.clone(), value.clone())
+}
+
+pub fn set_item_scalar(mut state: RoleState, value: str, label: str) {
+    state.has_item = true
+    state.item_scalar = value.clone()
+    state.item_fields = Map.new()
+    state.item_label = label.clone()
+}
+
+pub fn set_item_fields(mut state: RoleState, fields: Map<str, str>, scalar: str, label: str) {
+    state.has_item = true
+    state.item_scalar = scalar.clone()
+    state.item_fields = fields.clone()
+    state.item_label = label.clone()
+}
+
+pub fn clear_item(mut state: RoleState) {
+    state.has_item = false
+    state.item_scalar = ""
+    state.item_fields = Map.new()
+    state.item_label = ""
+}
+
+pub fn record_stat(mut state: RoleState, reg: str, path: str, exists: bool, is_lnk: bool) {
+    if reg.is_empty() {
+        return
+    }
+    let ex_s = if exists { "true" } else { "false" }
+    let lnk_s = if is_lnk { "true" } else { "false" }
+    // Always update role-scoped scalar register (never dropped on loop exit)
+    state.scalars.insert("$reg.stat.exists", ex_s.clone())
+    state.scalars.insert("$reg.stat.path", path.clone())
+    state.scalars.insert("$reg.stat.islnk", lnk_s.clone())
+    if state.has_item {
+        let entry: Map<str, str> = Map.new()
+        entry.insert("stat.exists", ex_s)
+        entry.insert("stat.path", path.clone())
+        entry.insert("stat.islnk", lnk_s)
+        if !state.item_scalar.is_empty() {
+            entry.insert("item", state.item_scalar.clone())
+        }
+        for fk in state.item_fields.keys_view() {
+            entry.insert(fk.clone(), state.item_fields.lookup(fk) ?? "")
+        }
+        let prev = state.reg_results.lookup(reg) ?? []
+        prev.push(entry)
+        state.reg_results.insert(reg.clone(), prev)
+    }
+}
+
+pub fn record_command_result(mut state: RoleState, reg: str, rc: i32, stdout: str) {
+    if reg.is_empty() {
+        return
+    }
+    state.scalars.insert("$reg.rc", "$rc")
+    state.scalars.insert("$reg.stdout", stdout.clone())
+}
+
+pub fn notify_handlers(mut state: RoleState, names: Vec<str>) {
+    for h in names {
+        if !state.pending_handlers.contains(h) {
+            state.pending_handlers.push(h.clone())
+        }
+    }
+}
+
+pub fn merge_stats(mut dst: RunStats, src: RunStats) {
+    dst.ok += src.ok
+    dst.changed += src.changed
+    dst.skipped += src.skipped
+    dst.failed += src.failed
+}

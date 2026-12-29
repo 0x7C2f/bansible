@@ -1,0 +1,390 @@
+namespace bansible
+
+// Unified expression, template, fact, and `when:` evaluator module.
+// Every caller uses one RoleState context with no split render functions or fact drift.
+
+/// Canonical fact names mapped from `ansible_facts['<key>']` -> `fact_<key>`.
+pub fn fact_key_for(expr: str) -> Option<str> {
+    if expr.starts_with("ansible_facts['") && expr.ends_with("']") {
+        let k = expr[15..expr.len() - 2].clone()
+        return .Some("fact_$k")
+    }
+    .None
+}
+
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let needs_quote = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == '+' || b == ',' || b == '%'
+        if !safe {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote {
+        return s.clone()
+    }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+fn split_filters(expr: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let in_sq = false
+    let in_dq = false
+    let depth: i32 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = expr.len()
+    while i < n {
+        let b = expr.byte(i)
+        if b == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if b == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if b == '(' {
+                depth += 1
+            } else if b == ')' && depth > 0 {
+                depth -= 1
+            } else if b == '|' && depth == 0 {
+                parts.push(expr[start..i].trim().clone())
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    parts.push(expr[start..n].trim().clone())
+    parts
+}
+
+fn apply_filter(value: str, found: bool, filt: str, state: RoleState) -> (str, bool) {
+    let f = filt.trim()
+    if f == "dirname" {
+        if !found || value.contains("{{") {
+            return (value.clone(), found)
+        }
+        let parent = std.path.parent(value) catch { NotFound { .. } => value.clone() }
+        return (parent, true)
+    }
+    if f == "quote" {
+        if !found || value.contains("{{") {
+            return (value.clone(), found)
+        }
+        return (shell_quote(value), true)
+    }
+    if f == "bool" {
+        let low = std.text.ascii_lower_str(value.trim())
+        let truthy = low == "true" || low == "yes" || low == "1"
+        return (if truthy { "true" } else { "false" }, true)
+    }
+    if f == "length" {
+        if state.lists.contains(value) {
+            let lst = state.lists.lookup(value) ?? []
+            return ("${lst.len()}", true)
+        }
+        return ("${value.len()}", true)
+    }
+    if f.starts_with("default(") && f.ends_with(")") {
+        let inner = f[8..f.len() - 1].trim()
+        let fallback = inner.clone()
+        let treat_empty = false
+        let comma = inner.find(",") catch { NotFound { .. } => 999999 }
+        if comma < inner.len() {
+            fallback = inner[0..comma].trim()
+            let second = std.text.ascii_lower_str(inner[comma + 1..inner.len()].trim())
+            treat_empty = second == "true"
+        }
+        if !found || (treat_empty && value.is_empty()) {
+            return (unquote(fallback), true)
+        }
+        return (value.clone(), true)
+    }
+    if f.starts_with("regex_replace(") && f.ends_with(")") {
+        let inner = f[14..f.len() - 1].trim()
+        let comma = inner.find(",") catch { NotFound { .. } => return (value.clone(), found) }
+        let pat_raw = unquote(inner[0..comma].trim())
+        let rep = unquote(inner[comma + 1..inner.len()].trim())
+        if pat_raw.starts_with("^") {
+            let prefix = pat_raw[1..pat_raw.len()].clone().replace("\\\\.", ".").replace("\\.", ".")
+            if value.starts_with(prefix) {
+                return ("$rep${value[prefix.len()..value.len()]}", true)
+            }
+            return (value.clone(), true)
+        }
+        if pat_raw.ends_with("$") {
+            let suffix = pat_raw[0..pat_raw.len() - 1].clone().replace("\\\\.", ".").replace("\\.", ".")
+            if value.ends_with(suffix) {
+                return ("${value[0..value.len() - suffix.len()]}$rep", true)
+            }
+            return (value.clone(), true)
+        }
+        return (value.replace(pat_raw.replace("\\\\.", ".").replace("\\.", "."), rep), true)
+    }
+    (value.clone(), found)
+}
+
+fn eval_base(raw: str, state: RoleState) -> (str, bool) {
+    let expr = raw.trim()
+    if expr.len() >= 2 {
+        let f = expr.byte(0)
+        let l = expr.byte(expr.len() - 1)
+        if (f == '\'' && l == '\'') || (f == '"' && l == '"') {
+            return (expr[1..expr.len() - 1].clone(), true)
+        }
+    }
+    if fact_key_for(expr) is .Some(fk) {
+        if state.scalars.contains(fk) {
+            return (state.scalars.lookup(fk) ?? "", true)
+        }
+        return ("", false)
+    }
+    if lookup_var(state, expr) is .Some(v) {
+        return (v, true)
+    }
+    if expr == "true" || expr == "false" {
+        return (expr.clone(), true)
+    }
+    // Check simple integer literal
+    let all_digits = !expr.is_empty()
+    for i in 0..expr.len() {
+        let b = expr.byte(i)
+        if !(b >= '0' && b <= '9') {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        return (expr.clone(), true)
+    }
+    ("", false)
+}
+
+/// Evaluates an expression (with ternary, chained filters, and fact lookup) against RoleState.
+pub fn eval_expr(raw: str, state: RoleState) -> (str, bool) {
+    let expr = raw.trim()
+    while expr.starts_with("(") && expr.ends_with(")") && expr.len() >= 2 {
+        expr = expr[1..expr.len() - 1].trim()
+    }
+    let if_pos = expr.find(" if ") catch { NotFound { .. } => 999999 }
+    let else_pos = expr.find(" else ") catch { NotFound { .. } => 999999 }
+    if if_pos < else_pos && else_pos < expr.len() {
+        let t_val = expr[0..if_pos].trim()
+        let cond_raw = expr[if_pos + 4..else_pos].trim()
+        let cond = if cond_raw.starts_with("(") && cond_raw.ends_with(")") {
+            cond_raw[1..cond_raw.len() - 1].trim()
+        } else {
+            cond_raw
+        }
+        let f_val = expr[else_pos + 6..expr.len()].trim()
+        return if eval_when(cond, state) {
+            eval_expr(t_val, state)
+        } else {
+            eval_expr(f_val, state)
+        }
+    }
+    let chain = split_filters(expr)
+    let (val, found) = eval_base(chain[0], state)
+    let idx: u64 = 1
+    while idx < chain.len() {
+        let (nv, nf) = apply_filter(val, found, chain[idx], state)
+        val = nv
+        found = nf
+        idx += 1
+    }
+    (val, found)
+}
+
+fn parse_ver_part(s: str) -> u64 {
+    let trimmed = s.trim()
+    let clean = if trimmed.starts_with("v") || trimmed.starts_with("V") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    std.num.parse_u64(clean) catch {
+        Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+fn compare_versions(lhs: str, rhs: str) -> i32 {
+    let a = lhs.trim().replace("v", "").replace("V", "").split(".")
+    let b = rhs.trim().replace("v", "").replace("V", "").split(".")
+    let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..max_len {
+        let av = if i < a.len() { parse_ver_part(a[i]) } else { 0 }
+        let bv = if i < b.len() { parse_ver_part(b[i]) } else { 0 }
+        if av < bv {
+            return -1
+        }
+        if av > bv {
+            return 1
+        }
+    }
+    0
+}
+
+/// Evaluates Ansible `when:` / `assert.that` conditions against RoleState.
+pub fn eval_when(cond: str, state: RoleState) -> bool {
+    let c = cond.trim()
+    if c.is_empty() || c == "true" {
+        return true
+    }
+    if c == "false" {
+        return false
+    }
+    if c.starts_with("not ") {
+        return !eval_when(c[4..c.len()], state)
+    }
+    if c.contains(" is version_compare(") {
+        let kw = " is version_compare("
+        let pos = c.find(kw) catch { NotFound { .. } => return false }
+        let (lhs, _) = eval_expr(c[0..pos].trim(), state)
+        let rest = c[pos + kw.len()..c.len()].trim()
+        let end_p = rest.find(")") catch { NotFound { .. } => return false }
+        let inner = rest[0..end_p]
+        let comma = inner.find(",") catch { NotFound { .. } => return false }
+        let (target, t_found) = eval_expr(inner[0..comma].trim(), state)
+        let target_ver = if t_found { target } else { unquote(inner[0..comma]) }
+        let op = unquote(inner[comma + 1..inner.len()])
+        let cmp = compare_versions(lhs, target_ver)
+        if op == ">=" { return cmp >= 0 }
+        if op == ">" { return cmp > 0 }
+        if op == "<=" { return cmp <= 0 }
+        if op == "<" { return cmp < 0 }
+        if op == "==" { return cmp == 0 }
+        if op == "!=" { return cmp != 0 }
+        return false
+    }
+    if c.contains("==") {
+        let eq = c.find("==") catch { NotFound { .. } => return false }
+        let (lhs, _) = eval_expr(c[0..eq].trim(), state)
+        let (rhs, rhs_found) = eval_expr(c[eq + 2..c.len()].trim(), state)
+        let final_rhs = if rhs_found { rhs } else { unquote(c[eq + 2..c.len()]) }
+        return lhs == final_rhs
+    }
+    if c.contains("!=") {
+        let neq = c.find("!=") catch { NotFound { .. } => return false }
+        let (lhs, _) = eval_expr(c[0..neq].trim(), state)
+        let (rhs, rhs_found) = eval_expr(c[neq + 2..c.len()].trim(), state)
+        let final_rhs = if rhs_found { rhs } else { unquote(c[neq + 2..c.len()]) }
+        return lhs != final_rhs
+    }
+    if c.contains("| length > 0") {
+        let pipe = c.find("|") catch { NotFound { .. } => return false }
+        let var_name = c[0..pipe].trim()
+        if state.lists.contains(var_name) {
+            let lst = state.lists.lookup(var_name) ?? []
+            return !lst.is_empty()
+        }
+        let (val, found) = eval_base(var_name, state)
+        return found && !val.is_empty() && val != "[]"
+    }
+    let (res, found) = eval_expr(c, state)
+    if !found {
+        return false
+    }
+    let low = std.text.ascii_lower_str(res.trim())
+    low == "true" || low == "yes" || low == "1"
+}
+
+fn eval_for_blocks(input: str, state: RoleState, depth: u64) -> str {
+    if depth > 4 {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = input.len()
+    while i < n {
+        let open = input.find_from("{% for ", i) catch {
+            NotFound { .. } => {
+                out.push_str(input[i..n])
+                break
+            }
+        }
+        out.push_str(input[i..open])
+        let head_end = input.find_from("%}", open + 7) catch {
+            NotFound { .. } => {
+                out.push_str(input[open..n])
+                break
+            }
+        }
+        let header = input[open + 7..head_end].trim()
+        let end_tag = "{% endfor %}"
+        let end_pos = input.find_from(end_tag, head_end + 2) catch {
+            NotFound { .. } => {
+                out.push_str(input[open..n])
+                break
+            }
+        }
+        let body = input[head_end + 2..end_pos].clone()
+        let in_pos = header.find(" in ") catch {
+            NotFound { .. } => {
+                out.push_str(input[open..end_pos + end_tag.len()])
+                i = end_pos + end_tag.len()
+                continue
+            }
+        }
+        let loop_var = header[0..in_pos].trim()
+        let list_name = header[in_pos + 4..header.len()].trim()
+        let items = state.lists.lookup(list_name) ?? []
+        for item in items {
+            let sub = state.clone()
+            sub.scalars.insert(loop_var.clone(), item.clone())
+            let nested = eval_for_blocks(body, sub, depth + 1)
+            out.push_str(eval_interpolations(nested, sub))
+        }
+        i = end_pos + end_tag.len()
+    }
+    out.to_str() catch { Malformed { .. } => input.clone() }
+}
+
+fn eval_interpolations(input: str, state: RoleState) -> str {
+    let cur = input.clone()
+    let pass: u64 = 0
+    while pass < 4 {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        let n = cur.len()
+        while i < n {
+            let open = cur.find_from("{{", i) catch {
+                NotFound { .. } => {
+                    out.push_str(cur[i..n])
+                    break
+                }
+            }
+            out.push_str(cur[i..open])
+            let close = cur.find_from("}}", open + 2) catch {
+                NotFound { .. } => {
+                    out.push_str(cur[open..n])
+                    break
+                }
+            }
+            let expr = cur[open + 2..close].trim()
+            let (val, found) = eval_expr(expr, state)
+            if found {
+                out.push_str(val)
+            } else {
+                out.push_str("{{ $expr }}")
+            }
+            i = close + 2
+        }
+        let next = out.to_str() catch { Malformed { .. } => return cur }
+        if next == cur {
+            return next
+        }
+        cur = next
+        pass += 1
+    }
+    cur
+}
+
+/// Renders nested `{% for %}` blocks and recursive `{{ expr }}` templates against RoleState.
+pub fn eval_template(input: str, state: RoleState) -> str {
+    let with_loops = eval_for_blocks(input, state, 0)
+    eval_interpolations(with_loops, state)
+}

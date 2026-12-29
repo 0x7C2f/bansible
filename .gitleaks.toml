@@ -1,0 +1,64 @@
+title = "bansible strict gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "hardcoded-home-path"
+description = "Hardcoded personal home directory path"
+regex = '''(?i)(?:/home/[a-z0-9._-]+(?:/|$)|/Users/[a-z0-9._-]+(?:/|$)|[A-Za-z]:\\Users\\[a-z0-9._-]+(?:\\|$))'''
+tags = ["pii", "path", "strict"]
+  [rules.allowlist]
+  regexes = [
+    '''(?i)/home/(?:user|runner|example|alice|bob)(?:/|$)''',
+    '''(?i)/Users/(?:user|runner|example|shared)(?:/|$)''',
+    '''(?i)[A-Za-z]:\\Users\\(?:user|runner|public|default)(?:\\|$)''',
+  ]
+
+[[rules]]
+id = "generic-high-confidence-secret"
+description = "Potential hardcoded API key, token, or password assignment"
+regex = '''(?i)(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|private[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9/+=._-]{16,}["']?'''
+entropy = 3.2
+tags = ["secret", "strict"]
+  [rules.allowlist]
+  regexes = [
+    '''(?i)(?:example|placeholder|changeme|dummy|test|sample|redacted|your[_-]?key|replace[_-]?me)''',
+  ]
+
+[[rules]]
+id = "ansible-vault-header"
+description = "Ansible Vault encrypted payload committed in repository"
+regex = '''\$ANSIBLE_VAULT;[0-9]+\.[0-9]+;AES256'''
+tags = ["ansible", "vault", "secret"]
+
+[[rules]]
+id = "github-token-strict"
+description = "GitHub personal access or app token"
+regex = '''\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b'''
+tags = ["github", "token", "secret"]
+
+[[rules]]
+id = "private-key-header"
+description = "Private cryptographic key header"
+regex = '''-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----'''
+tags = ["key", "secret"]
+
+[[rules]]
+id = "private-ipv4-hardcoded"
+description = "Hardcoded RFC1918 private IPv4 address"
+regex = '''\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b'''
+tags = ["network", "strict"]
+  [rules.allowlist]
+  regexes = [
+    '''\b127\.0\.0\.1\b''',
+    '''\b0\.0\.0\.0\b''',
+  ]
+
+[allowlist]
+description = "Ignore git metadata and build artifacts"
+paths = [
+  '''\.git/''',
+  '''\.blood/''',
+  '''^bansible$''',
+]

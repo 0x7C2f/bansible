@@ -1,0 +1,697 @@
+namespace bansible
+
+// Unified task convergence dispatcher and module implementations.
+// Every module returns a TaskOutcome; dispatch_outcome owns stats, notify, and output.
+
+pub enum TaskOutcome {
+    Skipped(str)
+    Ok(str)
+    Changed(str, str)
+    Failed(str)
+}
+
+/// Gathers local host facts through the HostEffects seam.
+pub fn gather_facts() -> Map<str, str> needs { HostEffects } {
+    let facts: Map<str, str> = Map.new()
+    facts.insert("fact_user_dir", HostEffects.env_var("HOME"))
+    facts.insert("fact_user_id", HostEffects.env_var("USER"))
+    let uid = HostEffects.run_cmd("id", ["-u"]).stdout
+    let gid = HostEffects.run_cmd("id", ["-g"]).stdout
+    let host = HostEffects.run_cmd("hostname", []).stdout
+    let arch = HostEffects.run_cmd("uname", ["-m"]).stdout
+    facts.insert("fact_user_uid", uid)
+    facts.insert("fact_user_gid", gid)
+    facts.insert("fact_hostname", if host.is_empty() { "localhost" } else { host })
+    facts.insert("fact_architecture", arch)
+    let os_rel = HostEffects.read_text("/etc/os-release")
+    let os_family = ""
+    let dist = ""
+    for line in os_rel.lines() {
+        if line.starts_with("ID=") {
+            let id = unquote(line[3..line.len()])
+            if dist.is_empty() {
+                dist = id.clone()
+            }
+            if id == "arch" || id == "cachyos" || id == "endeavouros" || id == "manjaro" {
+                os_family = "Archlinux"
+            }
+        } else if line.starts_with("ID_LIKE=") {
+            let like = unquote(line[8..line.len()])
+            if like.contains("arch") {
+                os_family = "Archlinux"
+            }
+        } else if line.starts_with("NAME=") {
+            dist = unquote(line[5..line.len()])
+        }
+    }
+    facts.insert("fact_os_family", os_family)
+    facts.insert("fact_distribution", dist)
+    facts
+}
+
+fn dispatch_outcome(outcome: TaskOutcome, task: TaskDef, label: str, mut state: RoleState) needs { HostEffects } {
+    match outcome {
+        .Skipped(note) => {
+            state.stats.skipped += 1
+            let suffix = if note.is_empty() { "" } else { " ($note)" }
+            HostEffects.write_out("skipping: [${state.role_name}] $label$suffix")
+        }
+        .Ok(note) => {
+            state.stats.ok += 1
+            let suffix = if note.is_empty() { "" } else { " ($note)" }
+            HostEffects.write_out("ok: [${state.role_name}] $label$suffix")
+        }
+        .Changed(note, diff) => {
+            state.stats.changed += 1
+            if state.check_mode {
+                let suffix = if note.is_empty() { "" } else { " ($note)" }
+                HostEffects.write_out("changed (check): [${state.role_name}] $label$suffix")
+                if state.diff_mode && !diff.is_empty() {
+                    HostEffects.write_out(diff)
+                }
+            } else {
+                notify_handlers(mut state, task.notify)
+                let suffix = if note.is_empty() { "" } else { " ($note)" }
+                HostEffects.write_out("changed: [${state.role_name}] $label$suffix")
+            }
+        }
+        .Failed(msg) => {
+            state.stats.failed += 1
+            HostEffects.write_err("failed: [${state.role_name}] $label: $msg")
+        }
+    }
+}
+
+fn arg_str(task: TaskDef, key: str, fallback: str, state: RoleState) -> str {
+    match task.args.lookup(key) {
+        .Some(v) => eval_template(v, state)
+        .None => fallback
+    }
+}
+
+fn regex_replace_all(body: str, pattern: str, replacement: str) -> Option<str> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {
+        unicode: true,
+        ucp: false,
+        word: false,
+        budget: .Runtime,
+        longest: false,
+        dialect: .Default,
+    }) catch {
+        regex.Refused { .. } => return .None
+    }
+    let hay = std.bytes.of_str(body)
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let matched = false
+    while cursor <= hay.len() {
+        let .Some(sp) = matcher.find_bytes_at(hay.view_of(), cursor) else {
+            break
+        }
+        matched = true
+        if sp.lo > cursor {
+            out.push_bytes(hay.view_of()[cursor..sp.lo])
+        }
+        out.push_str(replacement)
+        if sp.hi <= sp.lo {
+            if sp.hi >= hay.len() {
+                break
+            }
+            out.push_byte(hay[sp.hi])
+            cursor = sp.hi + 1
+        } else {
+            cursor = sp.hi
+        }
+    }
+    if !matched {
+        return .Some(body.clone())
+    }
+    if cursor < hay.len() {
+        out.push_bytes(hay.view_of()[cursor..hay.len()])
+    }
+    let rendered = out.to_str() catch { Malformed { .. } => return .None }
+    .Some(rendered)
+}
+
+fn mod_pacman(task: TaskDef, mut state: RoleState, label: str) needs { HostEffects } {
+    let raw_name = (task.args.lookup("name") ?? "").trim()
+    let var_key = if raw_name.starts_with("{{") && raw_name.ends_with("}}") {
+        raw_name[2..raw_name.len() - 2].trim()
+    } else {
+        ""
+    }
+    let pkgs: Vec<str> = if !var_key.is_empty() && state.lists.contains(var_key) {
+        state.lists.lookup(var_key) ?? []
+    } else {
+        let pkg_raw = eval_template(raw_name, state).trim()
+        if pkg_raw.is_empty() || pkg_raw == "[]" || pkg_raw.contains("{{") {
+            dispatch_outcome(.Skipped(""), task, label, mut state)
+            return
+        }
+        if pkg_raw.starts_with("[") && pkg_raw.ends_with("]") {
+            parse_inline_list(pkg_raw)
+        } else {
+            [pkg_raw]
+        }
+    }
+    if pkgs.is_empty() {
+        dispatch_outcome(.Skipped(""), task, label, mut state)
+        return
+    }
+    for pkg in pkgs {
+        if HostEffects.run_cmd("pacman", ["-Q", pkg.clone()]).rc == 0 {
+            dispatch_outcome(.Ok(pkg.clone()), task, label, mut state)
+        } else if state.check_mode {
+            dispatch_outcome(.Changed("would install $pkg", ""), task, label, mut state)
+        } else if HostEffects.run_cmd("sudo", ["pacman", "-S", "--noconfirm", "--needed", pkg.clone()]).rc == 0 {
+            dispatch_outcome(.Changed("installed $pkg", ""), task, label, mut state)
+        } else {
+            dispatch_outcome(.Failed("pacman failed for $pkg"), task, label, mut state)
+        }
+    }
+}
+
+fn mod_file(task: TaskDef, mut state: RoleState) -> TaskOutcome needs { HostEffects } {
+    let p = arg_str(task, "path", "", state)
+    let st = arg_str(task, "state", "file", state)
+    if p.is_empty() || p.contains("{{") {
+        return .Skipped("")
+    }
+    let exists = HostEffects.exists(p)
+    if st == "directory" {
+        if exists {
+            return .Ok("")
+        }
+        if state.check_mode {
+            return .Changed("mkdir $p", "")
+        }
+        if HostEffects.make_dir_all(p.clone()) {
+            return .Changed("mkdir $p", "")
+        }
+        return .Failed("mkdir failed: $p")
+    }
+    if st == "absent" {
+        if !exists {
+            return .Ok("")
+        }
+        if state.check_mode {
+            return .Changed("rm $p", "")
+        }
+        if HostEffects.remove(p.clone()) {
+            return .Changed("rm $p", "")
+        }
+        return .Failed("remove failed: $p")
+    }
+    .Ok("")
+}
+
+fn mod_copy(task: TaskDef, state: RoleState) -> TaskOutcome needs { HostEffects } {
+    let dest = arg_str(task, "dest", "", state)
+    if dest.is_empty() || dest.contains("{{") {
+        return .Skipped("")
+    }
+    if task.args.lookup("content") is .Some(raw_c) {
+        let rendered = eval_template(raw_c, state)
+        if !HostEffects.parent_dir_readable(dest) || (HostEffects.exists(dest) && !HostEffects.is_readable(dest)) {
+            return .Skipped("dest unreadable without root: $dest")
+        }
+        if HostEffects.exists(dest) && HostEffects.read_text(dest) == rendered {
+            return .Ok("")
+        }
+        if state.check_mode {
+            return .Changed(dest.clone(), "--- $dest\n+++ $dest (content)")
+        }
+        if HostEffects.write_text(dest.clone(), rendered) {
+            return .Changed(dest, "")
+        }
+        return .Failed("write failed: $dest")
+    }
+    let src = arg_str(task, "src", "", state)
+    let remote_src = arg_str(task, "remote_src", "false", state) == "true"
+    let actual_src = if remote_src { src } else { std.path.join(std.path.join(state.role_dir, "files"), src) }
+    if !HostEffects.exists(actual_src) {
+        return .Failed("missing src: $actual_src")
+    }
+    let same = if HostEffects.exists(dest) {
+        HostEffects.run_cmd("cmp", ["-s", actual_src.clone(), dest.clone()]).rc == 0
+    } else {
+        false
+    }
+    if same {
+        return .Ok("")
+    }
+    if state.check_mode {
+        return .Changed("copy -> $dest", "")
+    }
+    let mode = arg_str(task, "mode", "0644", state)
+    if HostEffects.run_cmd("install", ["-m", mode, actual_src, dest.clone()]).rc == 0 {
+        return .Changed("copy -> $dest", "")
+    }
+    .Failed("install failed -> $dest")
+}
+
+fn mod_template(task: TaskDef, state: RoleState) -> TaskOutcome needs { HostEffects } {
+    let src_name = arg_str(task, "src", "", state)
+    let dest = arg_str(task, "dest", "", state)
+    if src_name.is_empty() || dest.is_empty() || src_name.contains("{{") || dest.contains("{{") {
+        return .Skipped("")
+    }
+    let src_path = std.path.join(std.path.join(state.role_dir, "templates"), src_name)
+    if !HostEffects.exists(src_path) {
+        return .Failed("missing template: $src_path")
+    }
+    let rendered = eval_template(HostEffects.read_text(src_path), state)
+    if HostEffects.exists(dest) && HostEffects.read_text(dest) == rendered {
+        return .Ok("")
+    }
+    if state.check_mode {
+        return .Changed(dest.clone(), "--- $dest\n+++ $dest (rendered)")
+    }
+    if HostEffects.write_text(dest.clone(), rendered) {
+        return .Changed(dest, "")
+    }
+    .Failed("write failed: $dest")
+}
+
+fn mod_replace(task: TaskDef, state: RoleState) -> TaskOutcome needs { HostEffects } {
+    let p = arg_str(task, "path", "", state)
+    let pat = arg_str(task, "regexp", "", state)
+    let rep = arg_str(task, "replace", "", state)
+    if p.is_empty() || pat.is_empty() || !HostEffects.exists(p) {
+        return .Skipped("replace")
+    }
+    let body = HostEffects.read_text(p)
+    let updated = match regex_replace_all(body, pat, rep) {
+        .Some(u) => u
+        .None => if body.contains(pat) { body.replace(pat, rep) } else { body.clone() }
+    }
+    if updated == body {
+        return .Ok("")
+    }
+    if state.check_mode {
+        return .Changed("replace in $p", "")
+    }
+    if HostEffects.write_text(p.clone(), updated) {
+        return .Changed("replace in $p", "")
+    }
+    .Failed("write failed: $p")
+}
+
+fn mod_command(task: TaskDef, mut state: RoleState) -> TaskOutcome needs { HostEffects } {
+    let is_probe = task.check_mode_override == "false" || task.changed_when == "false"
+    let creates = arg_str(task, "creates", "", state)
+    if !creates.is_empty() && HostEffects.exists(creates) {
+        return .Ok("creates exists")
+    }
+    let cmd_raw = if task.args.lookup("cmd") is .Some(c) {
+        eval_template(c, state)
+    } else {
+        eval_template(task.raw_arg, state)
+    }
+    let has_argv = !task.argv.is_empty()
+    if (!has_argv && cmd_raw.is_empty()) || (state.check_mode && !is_probe) {
+        return .Skipped("command check_mode")
+    }
+    let out = if has_argv {
+        let prog = eval_template(task.argv[0], state)
+        let rest: Vec<str> = []
+        for idx in 1..task.argv.len() {
+            rest.push(eval_template(task.argv[idx], state))
+        }
+        HostEffects.run_cmd(prog, rest)
+    } else {
+        let chdir = arg_str(task, "chdir", "", state)
+        HostEffects.run_shell(cmd_raw.clone(), chdir)
+    }
+    record_command_result(mut state, task.register.clone(), out.rc, out.stdout)
+    if is_probe {
+        return .Ok("")
+    }
+    if out.rc == 0 {
+        return .Changed("", "")
+    }
+    .Failed(if has_argv { task.argv[0].clone() } else { cmd_raw })
+}
+
+fn mod_systemd(task: TaskDef, state: RoleState) -> TaskOutcome needs { HostEffects } {
+    let scope = arg_str(task, "scope", "system", state)
+    let reload = arg_str(task, "daemon_reload", "false", state) == "true"
+    let svc_name = arg_str(task, "name", "", state)
+    let want_enabled = arg_str(task, "enabled", "", state)
+    let want_state = arg_str(task, "state", "", state)
+    let needs_change = reload
+    if !svc_name.is_empty() {
+        if want_enabled == "true" {
+            let en_args: Vec<str> = if scope == "user" {
+                ["--user", "is-enabled", svc_name.clone()]
+            } else {
+                ["is-enabled", svc_name.clone()]
+            }
+            if HostEffects.run_cmd("systemctl", en_args).rc != 0 {
+                needs_change = true
+            }
+        }
+        if want_state == "started" {
+            let ac_args: Vec<str> = if scope == "user" {
+                ["--user", "is-active", svc_name.clone()]
+            } else {
+                ["is-active", svc_name.clone()]
+            }
+            if HostEffects.run_cmd("systemctl", ac_args).rc != 0 {
+                needs_change = true
+            }
+        } else if want_state == "stopped" {
+            let ac_args: Vec<str> = if scope == "user" {
+                ["--user", "is-active", svc_name.clone()]
+            } else {
+                ["is-active", svc_name.clone()]
+            }
+            if HostEffects.run_cmd("systemctl", ac_args).rc == 0 {
+                needs_change = true
+            }
+        } else if want_state == "restarted" || want_state == "reloaded" {
+            needs_change = true
+        }
+    }
+    if !needs_change {
+        return .Ok("")
+    }
+    if state.check_mode {
+        return .Changed("systemd $scope", "")
+    }
+    let ok = true
+    if reload {
+        ok = if scope == "user" {
+            HostEffects.run_cmd("systemctl", ["--user", "daemon-reload"]).rc == 0
+        } else {
+            HostEffects.run_cmd("sudo", ["systemctl", "daemon-reload"]).rc == 0
+        }
+    }
+    if ok && !svc_name.is_empty() && want_enabled == "true" {
+        ok = if scope == "user" {
+            HostEffects.run_cmd("systemctl", ["--user", "enable", svc_name.clone()]).rc == 0
+        } else {
+            HostEffects.run_cmd("sudo", ["systemctl", "enable", svc_name.clone()]).rc == 0
+        }
+    }
+    if ok && !svc_name.is_empty() && (want_state == "restarted" || want_state == "started" || want_state == "stopped" || want_state == "reloaded") {
+        let verb = if want_state == "restarted" {
+            "restart"
+        } else if want_state == "started" {
+            "start"
+        } else if want_state == "reloaded" {
+            "reload"
+        } else {
+            "stop"
+        }
+        ok = if scope == "user" {
+            HostEffects.run_cmd("systemctl", ["--user", verb, svc_name]).rc == 0
+        } else {
+            HostEffects.run_cmd("sudo", ["systemctl", verb, svc_name]).rc == 0
+        }
+    }
+    if ok { .Changed("", "") } else { .Failed("systemctl failed") }
+}
+
+pub fn flush_handlers(mut state: RoleState) needs { HostEffects } {
+    if state.pending_handlers.is_empty() || state.flushing_handlers {
+        return
+    }
+    state.flushing_handlers = true
+    let handlers_path = std.path.join(state.role_dir, "handlers/main.yml")
+    let to_run = state.pending_handlers.clone()
+    state.pending_handlers = []
+    if HostEffects.exists(handlers_path) {
+        let handlers = parse_tasks_yaml(HostEffects.read_text(handlers_path))
+        for h in handlers {
+            if to_run.contains(h.name) {
+                HostEffects.write_out("RUNNING HANDLER [${state.role_name}] ${h.name}")
+                exec_task(h, mut state)
+            }
+        }
+    }
+    state.flushing_handlers = false
+}
+
+fn exec_single_task(task: TaskDef, mut state: RoleState) needs { HostEffects } {
+    let base_label = if task.name.is_empty() { task.module.clone() } else { task.name.clone() }
+    let label = if state.has_item && !state.item_label.is_empty() {
+        "$base_label (${state.item_label})"
+    } else {
+        base_label
+    }
+    for cond in task.when_conds {
+        if !eval_when(cond, state) {
+            dispatch_outcome(.Skipped(""), task, label, mut state)
+            return
+        }
+    }
+    let m = task.module
+    if m == "community.general.pacman" {
+        mod_pacman(task, mut state, label)
+        return
+    }
+    if m == "ansible.builtin.file" {
+        dispatch_outcome(mod_file(task, mut state), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.copy" {
+        dispatch_outcome(mod_copy(task, state), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.template" {
+        dispatch_outcome(mod_template(task, state), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.stat" {
+        let p = arg_str(task, "path", "", state)
+        let exists = !p.is_empty() && HostEffects.exists(p)
+        let is_lnk = exists && HostEffects.is_symlink(p)
+        record_stat(mut state, task.register.clone(), p, exists, is_lnk)
+        dispatch_outcome(.Ok(""), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.command" {
+        dispatch_outcome(mod_command(task, mut state), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.systemd_service" || m == "ansible.builtin.systemd" {
+        dispatch_outcome(mod_systemd(task, state), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.replace" {
+        dispatch_outcome(mod_replace(task, state), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.meta" {
+        if task.raw_arg.trim() == "flush_handlers" {
+            flush_handlers(mut state)
+        }
+        dispatch_outcome(.Ok(""), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.assert" {
+        for expr in task.that {
+            if !eval_when(expr, state) {
+                let fmsg = arg_str(task, "fail_msg", "assertion failed", state)
+                dispatch_outcome(.Failed(fmsg), task, label, mut state)
+                return
+            }
+        }
+        dispatch_outcome(.Ok(""), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.set_fact" {
+        for k in task.args.keys_view() {
+            let v = eval_template(task.args.lookup(k) ?? "", state)
+            set_scalar(mut state, k.clone(), v)
+        }
+        dispatch_outcome(.Ok(""), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.debug" {
+        let msg = arg_str(task, "msg", "", state)
+        dispatch_outcome(.Ok(msg), task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.get_url" {
+        let url = arg_str(task, "url", "", state)
+        let dest = arg_str(task, "dest", "", state)
+        let out: TaskOutcome = if url.is_empty() || dest.is_empty() {
+            .Skipped("")
+        } else if HostEffects.exists(dest) {
+            .Ok("")
+        } else if state.check_mode {
+            .Changed("download $dest", "")
+        } else if HostEffects.run_cmd("curl", ["-fsSL", url, "-o", dest.clone()]).rc == 0 {
+            .Changed("downloaded $dest", "")
+        } else {
+            .Failed("curl failed for $dest")
+        }
+        dispatch_outcome(out, task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.unarchive" {
+        let src = arg_str(task, "src", "", state)
+        let dest = arg_str(task, "dest", "", state)
+        let out: TaskOutcome = if src.is_empty() || dest.is_empty() || state.check_mode {
+            .Skipped("unarchive check_mode")
+        } else if HostEffects.run_cmd("tar", ["-xf", src, "-C", dest]).rc == 0 {
+            .Changed("", "")
+        } else {
+            .Failed("tar failed")
+        }
+        dispatch_outcome(out, task, label, mut state)
+        return
+    }
+    if m == "community.general.npm" {
+        let pkg = arg_str(task, "name", "", state)
+        let is_global = arg_str(task, "global", "false", state) == "true"
+        let out: TaskOutcome = if pkg.is_empty() {
+            .Skipped("")
+        } else if is_global && HostEffects.run_cmd("npm", ["list", "-g", "--depth=0", pkg.clone()]).rc == 0 {
+            .Ok(pkg)
+        } else if state.check_mode {
+            .Changed("npm install $pkg", "")
+        } else if HostEffects.run_cmd("sudo", ["npm", "install", "-g", pkg.clone()]).rc == 0 {
+            .Changed("installed $pkg", "")
+        } else {
+            .Failed("npm install failed: $pkg")
+        }
+        dispatch_outcome(out, task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.group" {
+        let gname = arg_str(task, "name", "", state)
+        let out: TaskOutcome = if gname.is_empty() || gname.contains("{{") {
+            .Skipped("")
+        } else if HostEffects.run_cmd("getent", ["group", gname.clone()]).rc == 0 {
+            .Ok(gname)
+        } else if state.check_mode {
+            .Changed("groupadd $gname", "")
+        } else if HostEffects.run_cmd("sudo", ["groupadd", gname.clone()]).rc == 0 {
+            .Changed("created group $gname", "")
+        } else {
+            .Failed("groupadd failed: $gname")
+        }
+        dispatch_outcome(out, task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.user" {
+        let uname = arg_str(task, "name", "", state)
+        let out: TaskOutcome = if uname.is_empty() || uname.contains("{{") {
+            .Skipped("")
+        } else if HostEffects.run_cmd("id", [uname.clone()]).rc == 0 {
+            .Ok(uname)
+        } else if state.check_mode {
+            .Changed("useradd $uname", "")
+        } else if HostEffects.run_cmd("sudo", ["useradd", "-m", uname.clone()]).rc == 0 {
+            .Changed("created user $uname", "")
+        } else {
+            .Failed("useradd failed: $uname")
+        }
+        dispatch_outcome(out, task, label, mut state)
+        return
+    }
+    if m == "ansible.posix.authorized_key" {
+        let uname = arg_str(task, "user", "", state)
+        let key = arg_str(task, "key", "", state).trim()
+        let home = HostEffects.env_var("HOME")
+        let ak = std.path.join(home, ".ssh/authorized_keys")
+        let existing = HostEffects.read_text(ak)
+        let out: TaskOutcome = if uname.is_empty() || key.is_empty() {
+            .Skipped("")
+        } else if existing.contains(key) {
+            .Ok("")
+        } else if state.check_mode {
+            .Changed("append key", "")
+        } else if HostEffects.write_text(ak, "${existing}\n$key\n") {
+            .Changed("appended key", "")
+        } else {
+            .Failed("authorized_key write failed")
+        }
+        dispatch_outcome(out, task, label, mut state)
+        return
+    }
+    if m == "ansible.builtin.include_tasks" {
+        let inc_file = eval_template(task.raw_arg, state).trim()
+        let inc_path = std.path.join(std.path.join(state.role_dir, "tasks"), inc_file)
+        if inc_file.is_empty() || inc_file.contains("{{") || !HostEffects.exists(inc_path) {
+            dispatch_outcome(.Skipped(""), task, label, mut state)
+            return
+        }
+        let sub_tasks = parse_tasks_yaml(HostEffects.read_text(inc_path))
+        for st in sub_tasks {
+            exec_task(st, mut state)
+        }
+        return
+    }
+    dispatch_outcome(.Skipped("module $m"), task, label, mut state)
+}
+
+/// Runs a task over any configured `loop`, keeping scalar register/set_fact writes in role scope.
+pub fn exec_task(task: TaskDef, mut state: RoleState) needs { HostEffects } {
+    if !task.loop_items.is_empty() {
+        for li in task.loop_items {
+            let rendered_li = eval_template(li, state)
+            set_item_scalar(mut state, rendered_li.clone(), rendered_li)
+            exec_single_task(task, mut state)
+        }
+        clear_item(mut state)
+        return
+    }
+    if !task.loop_expr.is_empty() {
+        let expr = task.loop_expr.trim()
+        let key = if expr.starts_with("{{") && expr.ends_with("}}") {
+            expr[2..expr.len() - 2].trim()
+        } else {
+            expr
+        }
+        if state.dict_lists.contains(key) {
+            let items = state.dict_lists.lookup(key) ?? []
+            for d in items {
+                let lbl = d.lookup("dest") ?? (d.lookup("name") ?? (d.lookup("artifact") ?? ""))
+                set_item_fields(mut state, d, "", lbl)
+                exec_single_task(task, mut state)
+            }
+            clear_item(mut state)
+            return
+        }
+        if state.lists.contains(key) {
+            let items = state.lists.lookup(key) ?? []
+            for li in items {
+                let rendered_li = eval_template(li, state)
+                set_item_scalar(mut state, rendered_li.clone(), rendered_li)
+                exec_single_task(task, mut state)
+            }
+            clear_item(mut state)
+            return
+        }
+        if key.ends_with(".results") {
+            let reg_name = key[0..key.len() - 8]
+            if state.reg_results.contains(reg_name) {
+                let entries = state.reg_results.lookup(reg_name) ?? []
+                for entry in entries {
+                    let fields: Map<str, str> = Map.new()
+                    let scalar = entry.lookup("item") ?? ""
+                    for ek in entry.keys_view() {
+                        if ek == "item" {
+                            fields.insert("item", scalar.clone())
+                        } else {
+                            fields.insert(ek.clone(), entry.lookup(ek) ?? "")
+                        }
+                    }
+                    let lbl = entry.lookup("dest") ?? (entry.lookup("artifact") ?? scalar.clone())
+                    set_item_fields(mut state, fields, scalar, lbl)
+                    exec_single_task(task, mut state)
+                }
+                clear_item(mut state)
+                return
+            }
+            dispatch_outcome(.Skipped("dynamic loop $key"), task, task.name, mut state)
+            return
+        }
+    }
+    clear_item(mut state)
+    exec_single_task(task, mut state)
+}
